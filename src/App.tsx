@@ -3,13 +3,15 @@ import { motion, AnimatePresence } from 'motion/react';
 import {
   Play, Pause, Volume2, Info, List, ChevronDown, ChevronUp, Sparkles, Settings2, Clock, Radio,
   TerminalSquare, CheckCircle2, Loader2, Bot, Download, Lock, Key, ShieldAlert, Check,
-  HelpCircle, User, AlertCircle, RefreshCw, Trash2, ChevronLeft, Share2, Copy, ExternalLink, Globe
+  HelpCircle, User, AlertCircle, RefreshCw, Trash2, ChevronLeft, Share2, Copy, ExternalLink, Globe, LogOut
 } from 'lucide-react';
 import { initializeApp } from 'firebase/app';
 import { getAuth, signInWithPopup, GoogleAuthProvider, onAuthStateChanged, signOut, Auth, User as FirebaseUser } from 'firebase/auth';
 import { DEFAULT_COVER_IMAGE, MOCK_SHOW, transformShow } from './data';
 import { Transcript } from './components/Transcript';
 import { ThemeSwitcher } from './components/ThemeSwitcher';
+import { AuthGate, StudioGeminiStatus } from './components/AuthGate';
+import { SettingsModal } from './components/SettingsModal';
 import { ThemeId, getInitialThemeId, persistThemeId, getThemeById } from './themes';
 import { saveUserShow, getUserShows, deleteUserShow } from './lib/clientDb';
 import DOMPurify from 'dompurify';
@@ -274,6 +276,98 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<FirebaseUser | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
 
+  // --- STUDIO LAN AUTH & SETTINGS STATE (Bearer token kept strictly in JS memory) ---
+  const [studioToken, setStudioToken] = useState<string | null>(null);
+  const studioTokenRef = useRef<string | null>(null);
+  const [studioAuthChecked, setStudioAuthChecked] = useState(false);
+  const [studioNeedsSetup, setStudioNeedsSetup] = useState(false);
+  const [studioUsername, setStudioUsername] = useState<string>('');
+  const [studioEnvManaged, setStudioEnvManaged] = useState(false);
+  const [geminiStatus, setGeminiStatus] = useState<StudioGeminiStatus | null>(null);
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+
+  const setActiveStudioToken = (token: string | null) => {
+    studioTokenRef.current = token;
+    setStudioToken(token);
+  };
+
+  const handleStudioSignOut = async () => {
+    const token = studioTokenRef.current;
+    setIsSettingsOpen(false);
+    setActiveStudioToken(null);
+    setStudioUsername('');
+    setGeminiStatus(null);
+    if (token) {
+      try {
+        await fetch('/api/auth/logout', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+      } catch {
+        // ignore network errors on sign-out
+      }
+    }
+    try {
+      const res = await fetch('/api/auth/status');
+      if (res.ok) {
+        const data = await res.json();
+        setStudioNeedsSetup(Boolean(data.needsSetup));
+        setStudioEnvManaged(Boolean(data.envManaged));
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const studioAuthFetch = async (input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> => {
+    const headers = new Headers(init.headers || {});
+    headers.set('x-client-id', getClientId());
+    if (studioTokenRef.current) {
+      headers.set('Authorization', `Bearer ${studioTokenRef.current}`);
+    }
+    const res = await fetch(input, { ...init, headers });
+    if (res.status === 401 && studioTokenRef.current) {
+      setActiveStudioToken(null);
+      setIsSettingsOpen(false);
+    }
+    return res;
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch('/api/auth/status');
+        if (res.ok && !cancelled) {
+          const data = await res.json();
+          setStudioNeedsSetup(Boolean(data.needsSetup));
+          setStudioEnvManaged(Boolean(data.envManaged));
+        }
+      } catch (err) {
+        console.error('Failed to check studio auth status:', err);
+      } finally {
+        if (!cancelled) setStudioAuthChecked(true);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const refreshStudioSettings = async () => {
+    if (!studioTokenRef.current) return;
+    try {
+      const res = await studioAuthFetch('/api/settings');
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data?.username) setStudioUsername(data.username);
+      setStudioEnvManaged(Boolean(data?.envManaged));
+      if (data?.gemini) setGeminiStatus(data.gemini);
+    } catch (err) {
+      console.error('Failed to load studio settings:', err);
+    }
+  };
+
   const [quota, setQuota] = useState<{
     allowed: boolean;
     limit: number;
@@ -283,7 +377,7 @@ export default function App() {
     authRequired: boolean;
   } | null>(null);
 
-  const requiresAuth = !IS_DEV && !!auth && (quota ? quota.authRequired : true);
+  const requiresAuth = !IS_DEV && !!auth && (quota ? quota.authRequired : false);
   const isQuotaExhausted = !IS_DEV && !!quota && !quota.unlimited && quota.remaining <= 0;
 
   useEffect(() => {
@@ -322,25 +416,15 @@ export default function App() {
   };
 
   const refreshQuota = async () => {
+    if (!studioTokenRef.current) return;
     try {
-      const headers: Record<string, string> = {
-        'x-client-id': getClientId(),
-      };
-      if (auth?.currentUser) {
-        try {
-          const token = await auth.currentUser.getIdToken();
-          headers['Authorization'] = `Bearer ${token}`;
-        } catch (tokenErr) {
-          console.error("Error retrieving ID token:", tokenErr);
-        }
-      }
-      const res = await fetch("/api/quota", { headers });
+      const res = await studioAuthFetch("/api/quota");
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       const used = typeof data.used === 'number' ? data.used : 0;
       const limit = typeof data.limit === 'number' ? data.limit : 3;
       const unlimited = Boolean(data.unlimited);
-      const authRequired = typeof data.authRequired === 'boolean' ? data.authRequired : !IS_DEV;
+      const authRequired = typeof data.authRequired === 'boolean' ? data.authRequired : false;
       setQuota({
         allowed: unlimited || used < limit,
         limit: limit,
@@ -356,15 +440,17 @@ export default function App() {
         limit: DAILY_LIMIT,
         remaining: DAILY_LIMIT,
         used: 0,
-        unlimited: false,
-        authRequired: !IS_DEV
+        unlimited: true,
+        authRequired: false
       });
     }
   };
 
   useEffect(() => {
+    if (!studioToken) return;
     refreshQuota();
-  }, [currentUser]);
+    refreshStudioSettings();
+  }, [currentUser, studioToken]);
 
   useEffect(() => {
     let interval: any;
@@ -631,8 +717,10 @@ export default function App() {
 
 
   useEffect(() => {
+    if (!studioToken) return;
+
     // Check sharing configuration
-    fetch('/api/share/config')
+    studioAuthFetch('/api/share/config')
       .then(res => res.json())
       .then(data => {
         setIsSharingEnabled(!!data.isSharingEnabled);
@@ -652,7 +740,7 @@ export default function App() {
 
       const isShared = getQueryParam('share_id') || getQueryParam('share');
 
-      fetch('/api/shows')
+      studioAuthFetch('/api/shows')
         .then(res => res.json())
         .then((shows: any[]) => {
           const transformedShows = (shows && shows.length > 0)
@@ -687,10 +775,11 @@ export default function App() {
     };
 
     loadData();
-  }, []);
+  }, [studioToken]);
 
   // --- PLAYBACK OF SHARED SHOW ON BOOT ---
   useEffect(() => {
+    if (!studioToken) return;
     const shareId = getQueryParam('share_id') || getQueryParam('share');
 
     if (shareId) {
@@ -699,7 +788,7 @@ export default function App() {
       setSharedShowLoading(true);
       setView('player');
 
-      fetch(`/api/shares/${shareId}`)
+      studioAuthFetch(`/api/shares/${shareId}`)
         .then(res => {
           if (!res.ok) throw new Error('Shared show not found on server');
           return res.json();
@@ -721,7 +810,7 @@ export default function App() {
           setSharedShowLoading(false);
         });
     }
-  }, []);
+  }, [studioToken]);
 
   const getBlobFromUrl = async (url: string): Promise<Blob> => {
     if (url.startsWith('data:')) {
@@ -732,7 +821,7 @@ export default function App() {
     const fetchUrl = isExternal
       ? `/api/download-proxy?url=${encodeURIComponent(url)}`
       : url;
-    const res = await fetch(fetchUrl);
+    const res = await studioAuthFetch(fetchUrl);
     if (!res.ok) throw new Error(`Failed to fetch media file: ${res.statusText}`);
     return await res.blob();
   };
@@ -772,11 +861,10 @@ export default function App() {
         date: selectedShow.date || new Date().toLocaleDateString()
       };
 
-      const res = await fetch('/api/share', {
+      const res = await studioAuthFetch('/api/share', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-client-id': getClientId(),
         },
         body: JSON.stringify(metadata)
       });
@@ -842,6 +930,9 @@ export default function App() {
           xhr.open('PUT', uploadUrl, true);
           xhr.setRequestHeader('Content-Type', audioMime);
           xhr.setRequestHeader('x-client-id', getClientId());
+          if (studioTokenRef.current) {
+            xhr.setRequestHeader('Authorization', `Bearer ${studioTokenRef.current}`);
+          }
 
           xhr.upload.onprogress = (e) => {
             if (e.lengthComputable) {
@@ -892,6 +983,9 @@ export default function App() {
             xhr.open('PUT', uploadCoverUrl, true);
             xhr.setRequestHeader('Content-Type', 'image/png');
             xhr.setRequestHeader('x-client-id', getClientId());
+            if (studioTokenRef.current) {
+              xhr.setRequestHeader('Authorization', `Bearer ${studioTokenRef.current}`);
+            }
 
             xhr.upload.onprogress = (e) => {
               if (e.lengthComputable) {
@@ -1029,7 +1123,7 @@ export default function App() {
         const fetchUrl = isExternal
           ? `/api/download-proxy?url=${encodeURIComponent(url)}`
           : url;
-        const res = await fetch(fetchUrl);
+        const res = await studioAuthFetch(fetchUrl);
         if (!res.ok) throw new Error(`Failed to fetch URL: ${url}`);
         return await res.blob();
       };
@@ -1180,16 +1274,7 @@ export default function App() {
     try {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
-        'x-client-id': getClientId(),
       };
-      if (auth?.currentUser) {
-        try {
-          const token = await auth.currentUser.getIdToken();
-          headers['Authorization'] = `Bearer ${token}`;
-        } catch (tokenErr) {
-          console.error("Error retrieving ID token:", tokenErr);
-        }
-      }
 
       console.log("[Client] Sending POST request to /api/generate-show with payload:", {
         topic: p,
@@ -1198,7 +1283,7 @@ export default function App() {
         generationId
       });
 
-      const response = await fetch('/api/generate-show', {
+      const response = await studioAuthFetch('/api/generate-show', {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -1415,11 +1500,10 @@ export default function App() {
     }
     if (generationIdRef.current) {
       try {
-        await fetch('/api/cancel-show', {
+        await studioAuthFetch('/api/cancel-show', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'x-client-id': getClientId(),
           },
           body: JSON.stringify({ generationId: generationIdRef.current })
         });
@@ -1478,6 +1562,35 @@ export default function App() {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
   }, [generationLogs, view, isScrolledToBottom]);
+
+  if (!studioAuthChecked) {
+    return (
+      <div className="fixed inset-0 w-full h-full bg-[var(--bg-canvas)] text-[var(--text-primary)] flex items-center justify-center font-sans">
+        <ThemeAmbientBackground />
+        <div className="relative z-10 flex items-center gap-3 text-sm font-medium text-[var(--text-muted)]">
+          <Loader2 className="w-4 h-4 animate-spin text-[var(--accent-primary)]" />
+          <span>Connecting to hAI.RadioShow...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (!studioToken) {
+    return (
+      <AuthGate
+        needsSetup={studioNeedsSetup}
+        themeId={themeId}
+        onThemeChange={setThemeId}
+        onAuthenticated={({ token, username, envManaged, gemini }) => {
+          setStudioNeedsSetup(false);
+          setStudioUsername(username);
+          setStudioEnvManaged(envManaged);
+          if (gemini) setGeminiStatus(gemini);
+          setActiveStudioToken(token);
+        }}
+      />
+    );
+  }
 
   if (view === 'generating') {
     return (
@@ -1831,10 +1944,49 @@ export default function App() {
                 </a>
               </nav>
 
-              <div className="flex items-center gap-3 shrink-0">
+              <div className="flex items-center gap-2 shrink-0">
                 <ThemeSwitcher themeId={themeId} onChange={setThemeId} />
+                <button
+                  type="button"
+                  onClick={() => setIsSettingsOpen(true)}
+                  className="relative px-3 py-2 rounded-xl bg-[var(--bg-subtle)] hover:bg-[var(--bg-surface-hover)] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                  title="Studio Settings & Gemini API Key"
+                >
+                  <Key className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+                  <span className="hidden sm:inline">Settings</span>
+                  {geminiStatus && !geminiStatus.configured && (
+                    <span className="w-2 h-2 rounded-full bg-amber-400 shrink-0" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleStudioSignOut}
+                  className="p-2 rounded-xl bg-[var(--bg-subtle)] hover:bg-[var(--bg-surface-hover)] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer shrink-0"
+                  title={`Sign Out (${studioUsername})`}
+                  aria-label="Sign Out"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                </button>
               </div>
             </header>
+
+            {geminiStatus && !geminiStatus.configured && (
+              <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 p-4 rounded-2xl bg-[var(--bg-surface)] border border-amber-500/35 backdrop-blur-md">
+                <div className="flex items-start gap-2.5 text-xs text-[var(--text-secondary)]">
+                  <Key className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <span>
+                    <strong className="text-[var(--text-primary)]">Gemini API Key required:</strong> Open Settings to enter your Gemini API key before generating radio shows.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIsSettingsOpen(true)}
+                  className="px-3.5 py-1.5 rounded-xl bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)] hover:bg-[var(--btn-primary-hover)] font-bold text-xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  Configure Key
+                </button>
+              </div>
+            )}
 
             {/* Optional Signed-In Account Bar */}
             {requiresAuth && (authLoading || currentUser) && (
@@ -2160,6 +2312,18 @@ export default function App() {
           </section>
           </div>
         </div>
+
+        <SettingsModal
+          isOpen={isSettingsOpen}
+          onClose={() => setIsSettingsOpen(false)}
+          username={studioUsername}
+          envManaged={studioEnvManaged}
+          geminiStatus={geminiStatus}
+          authFetch={studioAuthFetch}
+          onGeminiStatusChange={setGeminiStatus}
+          onTokenRotated={(newToken) => setActiveStudioToken(newToken)}
+          onSignOut={handleStudioSignOut}
+        />
       </div>
     );
   }
@@ -2255,7 +2419,21 @@ export default function App() {
                 <span>Studio</span>
               </button>
 
-              <ThemeSwitcher themeId={themeId} onChange={setThemeId} />
+              <div className="flex items-center gap-1.5 shrink-0">
+                <ThemeSwitcher themeId={themeId} onChange={setThemeId} />
+                <button
+                  type="button"
+                  onClick={() => setIsSettingsOpen(true)}
+                  className="relative p-2 rounded-xl bg-[var(--bg-subtle)] hover:bg-[var(--bg-surface-hover)] border border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                  title="Studio Settings & Gemini API Key"
+                  aria-label="Studio Settings"
+                >
+                  <Key className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+                  {geminiStatus && !geminiStatus.configured && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-amber-400 absolute top-1.5 right-1.5" />
+                  )}
+                </button>
+              </div>
             </div>
 
             <div className="flex-1 overflow-y-auto scrollbar-hide px-8 pb-10 space-y-8">
@@ -2695,6 +2873,18 @@ export default function App() {
           </div>
         )}
       </AnimatePresence>
+
+      <SettingsModal
+        isOpen={isSettingsOpen}
+        onClose={() => setIsSettingsOpen(false)}
+        username={studioUsername}
+        envManaged={studioEnvManaged}
+        geminiStatus={geminiStatus}
+        authFetch={studioAuthFetch}
+        onGeminiStatusChange={setGeminiStatus}
+        onTokenRotated={(newToken) => setActiveStudioToken(newToken)}
+        onSignOut={handleStudioSignOut}
+      />
 
       <audio
         ref={audioRef}

@@ -28,10 +28,11 @@ COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/public ./public
 COPY --from=builder /app/agent ./agent
 
-RUN mkdir -p /app/output
+RUN mkdir -p /app/output /app/data
 
 ENV NODE_ENV=production
 ENV PORT=8765
+ENV DATA_DIR=/app/data
 ENV SELF_HOSTED=true
 ENV DAILY_QUOTA_LIMIT=0
 

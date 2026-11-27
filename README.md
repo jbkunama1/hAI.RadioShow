@@ -4,32 +4,29 @@ Generate complete radio shows from simple prompts, featuring dynamic background 
 
 ## Deploy in Your Homelab (Docker Compose)
 
-`hAI.RadioShow` is preconfigured to run on port `8765` on the `highfishNetwork` Docker network with self-hosted mode enabled (no Google Sign-In popup required on LAN IPs and no daily quota cap by default).
+`hAI.RadioShow` runs on port `8765` on the `highfishNetwork` Docker network and is protected by a built-in username/password login gate. Your credentials and encrypted Gemini API key persist across container restarts in the `hai_radioshow_data` volume (`/app/data`).
 
-### 1. Copy the project to your homelab host
-Export/clone this repository to your Docker host (e.g., `/opt/hai-radioshow`) and `cd` into it.
-
-### 2. Create the external Docker network (skip if it already exists)
+### 1. Create the external Docker network (skip if it already exists)
 ```bash
 docker network create highfishNetwork
 ```
 
-### 3. Configure your environment
+### 2. Optional: Configure `.env`
 ```bash
 cp .env.example .env
 ```
-Edit `.env` and set your `GEMINI_API_KEY` (and optional `TZ`, e.g., `Europe/Zurich`).
+- You can leave `ADMIN_USER`, `ADMIN_PASSWORD`, and `GEMINI_API_KEY` empty and set all of them directly in the browser on first visit.
+- Or pre-set `ADMIN_USER` and `ADMIN_PASSWORD` in `.env` so the login screen appears immediately without first-run setup.
 
-### 4. Build and start the container
+### 3. Build and start the container
 ```bash
 docker compose up -d --build
 ```
 
-### 5. Verify it's running
-```bash
-curl http://localhost:8765/api/health
-```
-You should see `{"status":"ok","selfHosted":true,"geminiConfigured":true}`. Then open `http://<your-homelab-ip>:8765` in your browser.
+### 4. Sign in and configure your Gemini API key
+1. Open `http://<your-homelab-ip>:8765`.
+2. Complete the one-time **Admin Setup** (or sign in with your configured `ADMIN_USER` / `ADMIN_PASSWORD`).
+3. Click **Settings** (key icon in the top bar) to enter, update, or remove your Gemini API key anytime — it is encrypted at rest on the server and never sent back to the browser.
 
 ### Optional: Reverse Proxy Note (Nginx / Traefik / Caddy)
 Show generation streams live progress over Server-Sent Events (`/api/generate-show`) and can take ~5 minutes. If you place `hAI.RadioShow` behind Nginx or Nginx Proxy Manager, disable response buffering and raise the read timeout:
@@ -37,11 +34,6 @@ Show generation streams live progress over Server-Sent Events (`/api/generate-sh
 proxy_buffering off;
 proxy_cache off;
 proxy_read_timeout 600s;
-```
-
-### Updating Later
-```bash
-docker compose up -d --build --force-recreate
 ```
 
 ## Run Locally (Dev)
@@ -52,8 +44,7 @@ docker compose up -d --build --force-recreate
    ```bash
    npm install
    ```
-2. Set `GEMINI_API_KEY` in `.env`
-3. Start the development server:
+2. Start the development server:
    ```bash
    npm run dev
    ```

@@ -1,6 +1,7 @@
 node_modules
 dist
 output
+data
 .git
 .env
 .env.local

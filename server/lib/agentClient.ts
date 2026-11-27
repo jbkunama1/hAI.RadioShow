@@ -7,8 +7,11 @@
 /*  Types                                                      */
 /* ────────────────────────────────────────────────────────── */
 
+import { getEffectiveGeminiApiKey } from "./studioAuth.ts";
+
 export interface InteractionOptions {
   prompt: string;
+  apiKey?: string;
   agentName?: string;
   environmentId?: string;
   previousInteractionId?: string;
@@ -100,7 +103,7 @@ export async function createInteraction(
     payload.previous_interaction_id = opts.previousInteractionId;
   }
 
-  const apiKey = process.env.GEMINI_API_KEY || process.env.API_KEY || "";
+  const apiKey = (opts.apiKey || getEffectiveGeminiApiKey()).trim();
   const response = await fetch(`${API_BASE_URL}/interactions`, {
     method: "POST",
     headers: {

@@ -11,18 +11,23 @@ services:
     environment:
       NODE_ENV: production
       PORT: 8765
+      DATA_DIR: /app/data
       TZ: ${TZ:-UTC}
       SELF_HOSTED: ${SELF_HOSTED:-true}
+      ADMIN_USER: ${ADMIN_USER:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GCS_BUCKET_NAME: ${GCS_BUCKET_NAME:-}
       DAILY_QUOTA_LIMIT: ${DAILY_QUOTA_LIMIT:-0}
     volumes:
       - hai_radioshow_output:/app/output
+      - hai_radioshow_data:/app/data
     networks:
       - highfishNetwork
 
 volumes:
   hai_radioshow_output:
+  hai_radioshow_data:
 
 networks:
   highfishNetwork:

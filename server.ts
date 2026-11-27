@@ -6,6 +6,24 @@ import { createInteraction, streamInteraction, API_BASE_URL } from "./server/lib
 import { extractJsonBlocks } from "./server/lib/jsonExtractor.ts";
 import { prefetchTopicAndHnArticles } from "./server/lib/urlPrefetch.ts";
 import { synthesizeRadioShowFromSandbox } from "./server/lib/radioSynthesizer.ts";
+import {
+  changeAdminPassword,
+  checkAuthRateLimit,
+  clearAuthFailures,
+  clearSavedGeminiApiKey,
+  extractBearerToken,
+  getEffectiveGeminiApiKey,
+  getGeminiKeyStatus,
+  isEnvAdminConfigured,
+  issueSessionToken,
+  needsInitialSetup,
+  recordAuthFailure,
+  revokeSessionToken,
+  setSavedGeminiApiKey,
+  setupInitialAdmin,
+  verifyCredentials,
+  verifySessionToken,
+} from "./server/lib/studioAuth.ts";
 import { exec } from 'child_process';
 import util from 'util';
 import fs from "fs";
@@ -294,8 +312,159 @@ async function startServer() {
   cleanUpOldGenerations();
 
   app.use(express.json({ limit: '50mb' }));
+
+  // --- PUBLIC HEALTH & AUTH ROUTES (accessible before login) ---
+  app.get("/api/health", (_req, res) => {
+    res.json({ status: "ok" });
+  });
+
+  app.get("/api/auth/status", (req, res) => {
+    const token = extractBearerToken(req.headers.authorization);
+    const verified = verifySessionToken(token);
+    res.setHeader("Cache-Control", "no-store");
+    res.json({
+      needsSetup: needsInitialSetup(),
+      authenticated: verified.valid,
+      username: verified.valid ? verified.username : null,
+      envManaged: isEnvAdminConfigured(),
+      geminiConfigured: verified.valid ? getGeminiKeyStatus().configured : undefined,
+    });
+  });
+
+  app.post("/api/auth/setup", (req, res) => {
+    const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+    const rate = checkAuthRateLimit(clientIp);
+    if (!rate.allowed) {
+      return res.status(429).json({
+        error: `Too many attempts. Please try again in ${Math.ceil((rate.retryAfterSec || 60) / 60)} minutes.`,
+      });
+    }
+
+    const { username, password, geminiApiKey } = req.body || {};
+    const result = setupInitialAdmin(username, password);
+    if ("error" in result) {
+      recordAuthFailure(clientIp);
+      return res.status(result.status).json({ error: result.error });
+    }
+
+    clearAuthFailures(clientIp);
+
+    // Optionally save an initial Gemini API key during first-run setup
+    if (typeof geminiApiKey === "string" && geminiApiKey.trim().length > 0) {
+      const keyResult = setSavedGeminiApiKey(geminiApiKey);
+      if ("error" in keyResult) {
+        return res.status(200).json({
+          token: result.token,
+          username: result.username,
+          envManaged: isEnvAdminConfigured(),
+          gemini: getGeminiKeyStatus(),
+          warning: keyResult.error,
+        });
+      }
+    }
+
+    return res.status(201).json({
+      token: result.token,
+      username: result.username,
+      envManaged: isEnvAdminConfigured(),
+      gemini: getGeminiKeyStatus(),
+    });
+  });
+
+  app.post("/api/auth/login", (req, res) => {
+    const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+    const rate = checkAuthRateLimit(clientIp);
+    if (!rate.allowed) {
+      return res.status(429).json({
+        error: `Too many failed login attempts. Try again in ${Math.ceil((rate.retryAfterSec || 60) / 60)} minutes.`,
+      });
+    }
+
+    if (needsInitialSetup()) {
+      return res.status(409).json({
+        error: "Initial admin setup is required before signing in.",
+        needsSetup: true,
+      });
+    }
+
+    const { username, password } = req.body || {};
+    const verified = verifyCredentials(username, password);
+    if (!verified.valid || !verified.username) {
+      recordAuthFailure(clientIp);
+      return res.status(401).json({ error: "Invalid username or password." });
+    }
+
+    clearAuthFailures(clientIp);
+    const token = issueSessionToken(verified.username);
+    res.setHeader("Cache-Control", "no-store");
+    return res.json({
+      token,
+      username: verified.username,
+      envManaged: isEnvAdminConfigured(),
+      gemini: getGeminiKeyStatus(),
+    });
+  });
+
+  app.post("/api/auth/logout", (req, res) => {
+    const token = extractBearerToken(req.headers.authorization);
+    revokeSessionToken(token);
+    res.json({ ok: true });
+  });
+
+  // Enforce server-verified Bearer token authentication on all protected /api/* and /output/* routes
+  const requireStudioAuth: express.RequestHandler = (req, res, next) => {
+    const token = extractBearerToken(req.headers.authorization);
+    const verified = verifySessionToken(token);
+    if (!verified.valid || !verified.username) {
+      res.setHeader("WWW-Authenticate", 'Bearer realm="hAI.RadioShow"');
+      return res.status(401).json({ error: "Authentication required" });
+    }
+    (req as any).studioUser = verified.username;
+    return next();
+  };
+
+  // --- PROTECTED STUDIO SETTINGS & ACCOUNT ROUTES ---
+  app.get("/api/settings", requireStudioAuth, (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.json({
+      username: (req as any).studioUser,
+      envManaged: isEnvAdminConfigured(),
+      gemini: getGeminiKeyStatus(),
+    });
+  });
+
+  app.put("/api/settings/gemini-key", requireStudioAuth, (req, res) => {
+    const { apiKey } = req.body || {};
+    const result = setSavedGeminiApiKey(apiKey);
+    if ("error" in result) {
+      return res.status(400).json({ error: result.error });
+    }
+    res.setHeader("Cache-Control", "no-store");
+    return res.json({ gemini: result.status });
+  });
+
+  app.delete("/api/settings/gemini-key", requireStudioAuth, (_req, res) => {
+    const status = clearSavedGeminiApiKey();
+    res.setHeader("Cache-Control", "no-store");
+    return res.json({ gemini: status });
+  });
+
+  app.post("/api/auth/change-password", requireStudioAuth, (req, res) => {
+    const { currentPassword, newPassword } = req.body || {};
+    const activeUser = String((req as any).studioUser || "");
+    const result = changeAdminPassword(currentPassword, newPassword, activeUser);
+    if ("error" in result) {
+      return res.status(result.status).json({ error: result.error });
+    }
+    res.setHeader("Cache-Control", "no-store");
+    return res.json({ token: result.token, username: activeUser });
+  });
+
+  // Gate all remaining /api/* routes behind requireStudioAuth
+  app.use("/api", requireStudioAuth);
+
   const OUTPUT_ALLOWED_EXT = new Set([".mp3", ".wav", ".png", ".jpg", ".jpeg", ".svg", ".json"]);
-  app.get("/output/*", (req, res) => {
+  app.get("/output/*", requireStudioAuth, (req, res) => {
     let relPath = "";
     try {
       relPath = decodeURIComponent(req.path.slice("/output/".length));
@@ -882,7 +1051,8 @@ async function startServer() {
   }
 
   app.get("/api/quota", async (req, res) => {
-    const authRequired = process.env.NODE_ENV === "production" && !isSelfHostedMode();
+    // Users reaching /api/quota are already authenticated via Studio Auth; no secondary Google popup needed
+    const authRequired = false;
     if (isUnlimitedQuota()) {
       return res.json({ used: 0, limit: 999999, unlimited: true, authRequired });
     }
@@ -1006,13 +1176,13 @@ async function startServer() {
     });
 
     try {
-      const apiKey = (process.env.GEMINI_API_KEY || process.env.API_KEY || "").trim();
+      const apiKey = getEffectiveGeminiApiKey();
       console.log(`[generate-show] Request received for topic: "${topic}", duration: "${duration}", mood: "${mood}", generationId: "${safeGenId}"`);
       console.log(`[generate-show] GEMINI_API_KEY presence verified: ${!!apiKey}`);
       if (!apiKey) {
         sendEvent({
           type: "error",
-          message: "GEMINI_API_KEY is not configured on the server. Set GEMINI_API_KEY in your .env or Docker environment and restart the container."
+          message: "GEMINI_API_KEY is not configured. Open Settings in the top menu to enter your Gemini API key, or set GEMINI_API_KEY in your Docker environment."
         });
         res.end();
         return;
@@ -1037,6 +1207,7 @@ async function startServer() {
       console.log(`[generate-show] Calling createInteraction with prompt: "${prompt.substring(0, 100)}..."`);
       const response = await createInteraction({
         prompt,
+        apiKey,
         environmentId: typeof requestedEnvId === "string" && ENV_ID_RE.test(requestedEnvId) ? requestedEnvId : undefined,
         previousInteractionId:
           typeof requestedPrevInteractionId === "string" && INTERACTION_ID_RE.test(requestedPrevInteractionId)
@@ -1420,14 +1591,6 @@ async function startServer() {
   app.get("/api/share/config", (req, res) => {
     res.json({
       isSharingEnabled: !!process.env.GCS_BUCKET_NAME
-    });
-  });
-
-  app.get("/api/health", (req, res) => {
-    res.json({
-      status: "ok",
-      selfHosted: isSelfHostedMode(),
-      geminiConfigured: !!(process.env.GEMINI_API_KEY || process.env.API_KEY),
     });
   });
 
