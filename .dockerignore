@@ -1,0 +1,12 @@
+node_modules
+dist
+output
+.git
+.env
+.env.local
+firebase-applet-config.json
+*firebase-adminsdk*.json
+service-account*.json
+*.log
+.DS_Store
+.aistudio
